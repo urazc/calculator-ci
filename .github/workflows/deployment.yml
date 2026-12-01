@@ -24,7 +24,11 @@ jobs:
           - {os: windows-latest, target: Windows}
 
     runs-on: ${{ matrix.os }}
-
+    
+    defaults:
+      run:
+        shell: bash
+        
     steps:
       - name: Check out the released commit
         uses: actions/checkout@v6
