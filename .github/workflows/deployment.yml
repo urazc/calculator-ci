@@ -46,12 +46,23 @@ jobs:
 
       - name: Install Podman on Windows
         if: runner.os == 'Windows'
+        # The installer can report failure when the machine is already running.
+        # Continue only if the mandatory readiness check below succeeds.
+        continue-on-error: true
         uses: redhat-actions/podman-install@v1
         with:
           github-token: ${{ github.token }}
 
       - name: Check Podman is ready
-        run: podman info
+        run: |
+          for attempt in {1..6}; do
+            if podman info; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Podman is not ready; stopping the deployment build."
+          exit 1
 
       - name: Create source archive
         run: git archive --format=zip --output=calculator-source.zip HEAD
