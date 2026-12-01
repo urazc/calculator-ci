@@ -1,66 +1,69 @@
-name: Deployment packages
+name: Prepare deployment artefacts
+
+# This example expects the existing "Automated Calculator Release" workflow to run
+# only on release-tag pushes and to publish a normal, mutable release.
+# Both workflows must be present on the repository's default branch.
 on:
-  push:
-    tags: ['v.*']
+  workflow_run:
+    workflows: ["Automated Calculator Release"]
+    types: [completed]
+
 permissions:
-  contents: read
+  contents: write
+
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {os: ubuntu-22.04, target: Linux-x86_64}
-    runs-on: ${{ matrix.os }}
+  build-deployment-artefacts:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-24.04
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Check out the released commit
+        uses: actions/checkout@v6
         with:
-          python-version: '3.11'
-      - run: python -m pip install pyinstaller
-      - run: python -m PyInstaller --onedir --name eam math_exam.py
-      - shell: bash
-        run: |
-          cp exam.uraz dist/eam/
-          cp calculator.py dist/eam/
-          echo "$GITHUB_REF_NAME" > dist/eam/VERSION
-          cd dist
-          python -m zipfile -c ../eam-${{ matrix.target }}.zip eam
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.target }}
-          path: eam-${{ matrix.target }}.zip
-  publish:
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          merge-multiple: true
-          path: packages
-      - name: Generate SHA-256 checksums
-        working-directory: packages
-        run: |
-          sha256sum *.zip > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-      - name: Wait for the separate release workflow
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Validate the release version
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ github.event.workflow_run.head_branch }}
         run: |
-          for attempt in {1..60}; do
-            if [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null)" = false ]; then
-              exit 0
-            fi
-            sleep 5
-          done
-          echo "Release not found. Check release.yml."
-          exit 1
-      - name: Upload deployment packages and checksums
+          if [[ ! "$RELEASE_VERSION" =~ ^v\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a version such as v.1.0.0; got: $RELEASE_VERSION"
+            exit 1
+          fi
+          REPO_ID="$(printf '%s' "${GITHUB_REPOSITORY,,}" | sha256sum | cut -c1-12)"
+          echo "VERSION=$RELEASE_VERSION" >> "$GITHUB_ENV"
+          echo "IMAGE=localhost/sccm4910-$REPO_ID:$RELEASE_VERSION" >> "$GITHUB_ENV"
+
+      - name: Create source archive
+        run: git archive --format=zip --output=calculator-source.zip HEAD
+
+      - name: Build the Podman image
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          RELEASE_COMMIT: ${{ github.event.workflow_run.head_sha }}
         run: |
-          gh release upload "$GITHUB_REF_NAME" packages/*.zip packages/SHA256SUMS.txt
+          podman build \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$RELEASE_COMMIT" \
+            --tag "$IMAGE" .
+
+      - name: Save image and checksums
+        run: |
+          podman save --format docker-archive --output calculator-image.tar "$IMAGE"
+          sha256sum calculator-source.zip calculator-image.tar > SHA256SUMS
+
+      # Upload checksums last. The watcher waits until all assets exist and
+      # match, so it will not deploy an incomplete set of artefacts.
+      - name: Add artefacts to the existing release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.VERSION }}
+          files: |
+            calculator-source.zip
+            calculator-image.tar
+            SHA256SUMS
+          preserve_order: true
+          fail_on_unmatched_files: true
