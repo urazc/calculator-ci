@@ -1,7 +1,5 @@
 name: Prepare deployment artefacts
 
-# This example expects the existing "Automated Calculator Release" workflow to run
-# only on release-tag pushes and to publish a normal, mutable release.
 # Both workflows must be present on the repository's default branch.
 on:
   workflow_run:
@@ -9,7 +7,7 @@ on:
     types: [completed]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-deployment-artefacts:
@@ -22,13 +20,11 @@ jobs:
         include:
           - {os: ubuntu-24.04, target: Linux}
           - {os: windows-latest, target: Windows}
-
     runs-on: ${{ matrix.os }}
-    
     defaults:
       run:
         shell: bash
-        
+
     steps:
       - name: Check out the released commit
         uses: actions/checkout@v6
@@ -48,12 +44,22 @@ jobs:
           echo "VERSION=$RELEASE_VERSION" >> "$GITHUB_ENV"
           echo "IMAGE=localhost/sccm4910-$REPO_ID:$RELEASE_VERSION" >> "$GITHUB_ENV"
 
+      - name: Install Podman on Windows
+        if: runner.os == 'Windows'
+        uses: redhat-actions/podman-install@v1
+        with:
+          github-token: ${{ github.token }}
+
+      - name: Check Podman is ready
+        run: podman info
+
       - name: Create source archive
         run: git archive --format=zip --output=calculator-source.zip HEAD
 
       - name: Build the Podman image
         env:
           RELEASE_COMMIT: ${{ github.event.workflow_run.head_sha }}
+          MSYS2_ARG_CONV_EXCL: '*'
         run: |
           podman build \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
@@ -61,13 +67,53 @@ jobs:
             --label "org.opencontainers.image.revision=$RELEASE_COMMIT" \
             --tag "$IMAGE" .
 
+      - name: Check that the container runs
+        run: podman run --rm --entrypoint python "$IMAGE" --version
+
       - name: Save image and checksums
         run: |
           podman save --format docker-archive --output calculator-image.tar "$IMAGE"
           sha256sum calculator-source.zip calculator-image.tar > SHA256SUMS
+          sha256sum -c SHA256SUMS
 
-      # Upload checksums last. The watcher waits until all assets exist and
-      # match, so it will not deploy an incomplete set of artefacts.
+      - name: Store deployment artefacts from this runner
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-${{ matrix.target }}
+          path: |
+            calculator-source.zip
+            calculator-image.tar
+            SHA256SUMS
+          if-no-files-found: error
+          overwrite: true
+
+  publish-deployment-artefacts:
+    needs: build-deployment-artefacts
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ github.event.workflow_run.head_branch }}
+
+    steps:
+      # Both matrix builds produce Linux/amd64 container images.
+      # Publish just one canonical set for the existing Watcher.
+      - name: Download the canonical deployment artefacts
+        uses: actions/download-artifact@v4
+        with:
+          name: deployment-Linux
+
+      - name: Verify the checksums before publication
+        run: sha256sum -c SHA256SUMS
+
+      - name: Confirm that the release already exists and is published
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test "$(gh release view "$VERSION" --json isDraft --jq .isDraft)" = false
+
+      # Upload checksums last, as in the original workflow.
       - name: Add artefacts to the existing release
         uses: softprops/action-gh-release@v3
         with:
